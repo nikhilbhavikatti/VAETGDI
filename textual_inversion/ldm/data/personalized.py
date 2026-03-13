@@ -142,73 +142,94 @@ class PersonalizedBase(Dataset):
                  center_crop=False,
                  mixing_prob=0.25,
                  coarse_class_text=None,
+                 mask_root=None,
+                 mask_key="shadow_mask",
+                 img_suffix_from="_obj.jpg",
+                 mask_suffix_to="_sm.png",
                  ):
-
         self.data_root = data_root
-
-        self.image_paths = [os.path.join(self.data_root, file_path) for file_path in os.listdir(self.data_root)]
-
-        # self._length = len(self.image_paths)
+        self.image_paths = [os.path.join(self.data_root, f) for f in os.listdir(self.data_root)]
         self.num_images = len(self.image_paths)
-        self._length = self.num_images 
+        self._length = self.num_images if set != "train" else self.num_images * repeats
+
+        self.size = size
+        self.flip_p = flip_p
 
         self.placeholder_token = placeholder_token
-
         self.per_image_tokens = per_image_tokens
         self.center_crop = center_crop
         self.mixing_prob = mixing_prob
-
         self.coarse_class_text = coarse_class_text
 
-        if per_image_tokens:
-            assert self.num_images < len(per_img_token_list), f"Can't use per-image tokens when the training set contains more than {len(per_img_token_list)} tokens. To enable larger sets, add more tokens to 'per_img_token_list'."
+        self.mask_root = mask_root
+        self.mask_key = mask_key
+        self.img_suffix_from = img_suffix_from
+        self.mask_suffix_to = mask_suffix_to
 
-        if set == "train":
-            self._length = self.num_images * repeats
-
-        self.size = size
         self.interpolation = {"linear": PIL.Image.LINEAR,
                               "bilinear": PIL.Image.BILINEAR,
                               "bicubic": PIL.Image.BICUBIC,
-                              "lanczos": PIL.Image.LANCZOS,
-                              }[interpolation]
-        self.flip = transforms.RandomHorizontalFlip(p=flip_p)
-
+                              "lanczos": PIL.Image.LANCZOS}[interpolation]
     def __len__(self):
         return self._length
 
     def __getitem__(self, i):
         example = {}
-        image = Image.open(self.image_paths[i % self.num_images])
-
-        if not image.mode == "RGB":
-            image = image.convert("RGB")
+        img_path = self.image_paths[i % self.num_images]
+        image = Image.open(img_path).convert("RGB")
 
         placeholder_string = self.placeholder_token
         if self.coarse_class_text:
             placeholder_string = f"{self.coarse_class_text} {placeholder_string}"
-
         if self.per_image_tokens and np.random.uniform() < self.mixing_prob:
             text = random.choice(imagenet_dual_templates_small).format(placeholder_string, per_img_token_list[i % self.num_images])
         else:
             text = random.choice(imagenet_templates_small).format(placeholder_string)
-            
         example["caption"] = text
 
-        # default to score-sde preprocessing
-        img = np.array(image).astype(np.uint8)
-        
-        if self.center_crop:
-            crop = min(img.shape[0], img.shape[1])
-            h, w, = img.shape[0], img.shape[1]
-            img = img[(h - crop) // 2:(h + crop) // 2,
-                (w - crop) // 2:(w + crop) // 2]
+        # load mask
+        if self.mask_root is None:
+            # infer sibling folder: ../shadow_mask_all
+            parent = os.path.dirname(os.path.normpath(self.data_root))
+            self.mask_root = os.path.join(parent, "shadow_mask_all")
 
-        image = Image.fromarray(img)
+        base = os.path.basename(img_path)
+        mask_name = base.replace(self.img_suffix_from, self.mask_suffix_to)
+        mask_path = os.path.join(self.mask_root, mask_name)
+
+        mask_img = Image.open(mask_path).convert("L")  # grayscale
+
+        # center crop must be applied consistently
+        img_np = np.array(image).astype(np.uint8)
+        mask_np = np.array(mask_img).astype(np.uint8)
+
+        if self.center_crop:
+            crop = min(img_np.shape[0], img_np.shape[1])
+            h, w = img_np.shape[0], img_np.shape[1]
+            img_np = img_np[(h - crop)//2:(h + crop)//2, (w - crop)//2:(w + crop)//2]
+            mask_np = mask_np[(h - crop)//2:(h + crop)//2, (w - crop)//2:(w + crop)//2]
+
+        image = Image.fromarray(img_np)
+        mask_img = Image.fromarray(mask_np)
+
+        # resize
         if self.size is not None:
             image = image.resize((self.size, self.size), resample=self.interpolation)
+            mask_img = mask_img.resize((self.size, self.size), resample=Image.NEAREST)
 
-        image = self.flip(image)
+        # SAME random flip for both
+        do_flip = (random.random() < self.flip_p)
+        if do_flip:
+            image = image.transpose(Image.FLIP_LEFT_RIGHT)
+            mask_img = mask_img.transpose(Image.FLIP_LEFT_RIGHT)
+
+        # normalize image to [-1, 1] 
         image = np.array(image).astype(np.uint8)
         example["image"] = (image / 127.5 - 1.0).astype(np.float32)
+
+        # mask to {0,1} float, shape HxWx1
+        mask = np.array(mask_img).astype(np.float32)
+        mask = (mask > 127).astype(np.float32)  # binarize
+        example[self.mask_key] = mask[..., None]  # H,W,1
+
         return example

@@ -456,6 +456,10 @@ class LatentDiffusion(DDPM):
             conditioning_key = None
         ckpt_path = kwargs.pop("ckpt_path", None)
         ignore_keys = kwargs.pop("ignore_keys", [])
+
+        self.mask_key = kwargs.pop("mask_key", "shadow_mask")
+        self.use_masked_loss = kwargs.pop("use_masked_loss", True)
+        self.masked_loss_weight = kwargs.pop("masked_loss_weight", 1.0)
         super().__init__(conditioning_key=conditioning_key, *args, **kwargs)
         self.concat_mode = concat_mode
         self.cond_stage_trainable = cond_stage_trainable
@@ -502,6 +506,19 @@ class LatentDiffusion(DDPM):
         self.cond_ids = torch.full(size=(self.num_timesteps,), fill_value=self.num_timesteps - 1, dtype=torch.long)
         ids = torch.round(torch.linspace(0, self.num_timesteps - 1, self.num_timesteps_cond)).long()
         self.cond_ids[:self.num_timesteps_cond] = ids
+
+    def get_mask(self, batch, bs=None):
+        if (not self.use_masked_loss) or (self.mask_key not in batch):
+            return None
+        m = batch[self.mask_key]  # expected H,W,1 or B,H,W,1
+        if len(m.shape) == 3:
+            m = m[..., None]
+        m = rearrange(m, 'b h w c -> b c h w') if len(m.shape) == 4 else rearrange(m, 'h w c -> 1 c h w')
+        m = m.to(memory_format=torch.contiguous_format).float().to(self.device)
+        if bs is not None:
+            m = m[:bs]
+        return m
+
 
     @rank_zero_only
     @torch.no_grad()
@@ -903,11 +920,16 @@ class LatentDiffusion(DDPM):
             return self.first_stage_model.encode(x)
 
     def shared_step(self, batch, **kwargs):
+        # x, c = self.get_input(batch, self.first_stage_key)
+        # loss = self(x, c)
+        # return loss
         x, c = self.get_input(batch, self.first_stage_key)
-        loss = self(x, c)
+        m = self.get_mask(batch, bs=x.shape[0])
+        loss = self(x, c, mask=m)
         return loss
 
-    def forward(self, x, c, *args, **kwargs):
+
+    def forward(self, x, c, mask=None, *args, **kwargs):
         t = torch.randint(0, self.num_timesteps, (x.shape[0],), device=self.device).long()
         if self.model.conditioning_key is not None:
             assert c is not None
@@ -917,7 +939,7 @@ class LatentDiffusion(DDPM):
                 tc = self.cond_ids[t].to(self.device)
                 c = self.q_sample(x_start=c, t=tc, noise=torch.randn_like(c.float()))
 
-        return self.p_losses(x, c, t, *args, **kwargs)
+        return self.p_losses(x, c, t, mask=mask, *args, **kwargs)
 
     def _rescale_annotations(self, bboxes, crop_coordinates):  # TODO: move to dataset
         def rescale_bbox(bbox):
@@ -1050,7 +1072,7 @@ class LatentDiffusion(DDPM):
         kl_prior = normal_kl(mean1=qt_mean, logvar1=qt_log_variance, mean2=0.0, logvar2=0.0)
         return mean_flat(kl_prior) / np.log(2.0)
 
-    def p_losses(self, x_start, cond, t, noise=None):
+    def p_losses(self, x_start, cond, t, noise=None, mask=None):
         noise = default(noise, lambda: torch.randn_like(x_start))
         x_noisy = self.q_sample(x_start=x_start, t=t, noise=noise)
         model_output = self.apply_model(x_noisy, t, cond)
@@ -1065,7 +1087,24 @@ class LatentDiffusion(DDPM):
         else:
             raise NotImplementedError()
 
-        loss_simple = self.get_loss(model_output, target, mean=False).mean([1, 2, 3])
+        #loss_simple = self.get_loss(model_output, target, mean=False).mean([1, 2, 3])
+        raw = self.get_loss(model_output, target, mean=False)  # (B,4,h,w)
+
+        if mask is not None:
+            # downsample mask to latent/noise resolution
+            mask_latent = torch.nn.functional.interpolate(mask, size=raw.shape[-2:], mode="nearest")
+            mask_latent = mask_latent.expand_as(raw)  # (B,4,h,w)
+
+            denom = mask_latent.sum() + 1e-8
+            if denom.item() > 0:
+                loss_simple = (raw * mask_latent).sum() / denom
+                loss_simple = loss_simple[None]  # keep shape compatible with logging below
+            else:
+                # fallback if mask is empty
+                loss_simple = raw.mean([1,2,3])
+        else:
+            loss_simple = raw.mean([1,2,3])
+
         loss_dict.update({f'{prefix}/loss_simple': loss_simple.mean()})
 
         logvar_t = self.logvar[t].to(self.device)
@@ -1075,7 +1114,9 @@ class LatentDiffusion(DDPM):
             loss_dict.update({f'{prefix}/loss_gamma': loss.mean()})
             loss_dict.update({'logvar': self.logvar.data.mean()})
 
-        loss = self.l_simple_weight * loss.mean()
+        #loss = self.l_simple_weight * loss.mean()
+        loss = self.l_simple_weight * loss_simple.mean() * self.masked_loss_weight
+
 
         loss_vlb = self.get_loss(model_output, target, mean=False).mean(dim=(1, 2, 3))
         loss_vlb = (self.lvlb_weights[t] * loss_vlb).mean()

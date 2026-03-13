@@ -17,6 +17,9 @@ model:
     scale_factor: 0.18215
     use_ema: False
     embedding_reg_weight: 0.0
+    mask_key: shadow_mask
+    use_masked_loss: true
+    masked_loss_weight: 1.0
 
     personalization_config:
       target: ldm.modules.embedding_manager.EmbeddingManager
